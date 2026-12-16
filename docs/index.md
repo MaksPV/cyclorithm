@@ -30,7 +30,7 @@ $ cyclo run route.cyclo --start 2026-01-09T00:00:00 --end 2026-01-10T00:00:00
 | [CLI](reference/cli.md) | Команды `run` / `next` / `check`, коды 0/1/2 |
 | [Стандартная библиотека](reference/stdlib.md) | Календарь, `day_of_week`, `rand` |
 | [Рецепты](cookbook/index.md) | Примеры решения типовых задач |
-| [Интеграции](ecosystem/integrations.md) | Планировщик cyclo-agent и редактор расписаний в браузере |
+| [Интеграции](ecosystem/integrations.md) | HTTP-сервер, планировщик cyclo-agent и редактор расписаний в браузере |
 | [Библиотека Python](ecosystem/python.md) | Функции проверки и расчёта расписаний, класс `Schedule` |
 | [C++-библиотека](ecosystem/cpp.md) | C ABI, класс `cyclo::Schedule` |
 | [Глоссарий](glossary.md) | Определения терминов языка |

@@ -8,7 +8,7 @@
 
 ```console
 $ cyclo --version
-cyclo 0.3.2
+cyclo 0.4.0
 ```
 
 ## Из исходников

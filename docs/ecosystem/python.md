@@ -13,7 +13,7 @@ CPython 3.10 и новее. Для установки Rust не требуетс
 
 ```sh
 python3 -m venv .venv
-.venv/bin/pip install cyclorithm-0.3.2-cp310-abi3-manylinux_2_34_x86_64.whl
+.venv/bin/pip install cyclorithm-0.4.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
 .venv/bin/python -c "import cyclorithm; print(cyclorithm.__version__)"
 ```
 

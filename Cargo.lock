@@ -72,7 +72,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "cyclorithm-cli"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "cyclorithm-core",
@@ -81,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "cyclorithm-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "pest",
  "pest_derive",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "cyclorithm-cpp"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "cyclorithm-core",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "cyclorithm-python"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "cyclorithm-core",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "cyclorithm-serve"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "cyclorithm-core",
