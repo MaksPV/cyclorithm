@@ -19,11 +19,12 @@ iCalendar (RFC 5545) будет содержать по одному `VEVENT` н
 
 ## HTTP-сервер
 
-**Статус** — запланировано.
+**Статус** — сделано.
 
-Добавить сервер `cyclorithm-serve` на `tiny_http` с маршрутами `POST /run`,
-`POST /next` и `GET /health`. Для запуска подготовить образ Docker
-с многоэтапной сборкой.
+Сервер `cyclo-serve` (крейт `cyclorithm-serve`) на `tiny_http`: `POST /run`
+принимает исходник и параметры окна, возвращает массив событий;
+`GET /health` — проверка живости. Образ Docker — многоэтапная сборка,
+запуск описан в [интеграциях](ecosystem/integrations.md#http-server).
 
 ## Часовые пояса IANA и DST {#iana-and-dst}
 

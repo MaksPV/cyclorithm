@@ -51,3 +51,9 @@ jobs:
         run: |
           g++ -std=c++17 -g -fsanitize=address,undefined -I include tests/smoke.cpp ../../target/debug/libcyclorithm.a -ldl -lpthread -lm -o /tmp/smoke_asan
           /tmp/smoke_asan
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: build image
+        run: docker build -t cyclo-serve:ci .

@@ -4,6 +4,7 @@ members = [
     "crates/cyclorithm-cli",
     "crates/cyclorithm-python",
     "crates/cyclorithm-cpp",
+    "crates/cyclorithm-serve",
 ]
 resolver = "2"
 

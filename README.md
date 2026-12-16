@@ -27,6 +27,29 @@ $ cargo run -p cyclorithm-cli -- run examples/valid/route.cyclo --start 2026-01-
 Синтаксис языка, примеры и команды `next` и `check` описаны в [документации](https://makspv.github.io/cyclorithm/).
 Готовые сборки для Linux и Windows (x86-64 и ARM64) доступны на [странице релизов](https://github.com/MaksPV/cyclorithm/releases).
 
+## HTTP-сервер
+
+`cyclo-serve` — stateless HTTP-обёртка над ядром: принимает исходник
+расписания в теле запроса и возвращает JSON-массив событий.
+
+```console
+$ cargo run -p cyclorithm-serve
+$ curl -sS -X POST 127.0.0.1:8080/run \
+    -H 'Content-Type: application/json' \
+    -d '{"code": "<исходник>", "params": {"start": "2026-01-01", "end": "+1d"}}'
+```
+
+Тело запроса: `{"code": "...", "params": {"start": "...", "end": "...", "libs"?: {...}}}`.
+Порт — `CYCLO_PORT` (дефолт `8080`), `GET /health` — проверка живости.
+Подробности и примеры — в [интеграциях](https://makspv.github.io/cyclorithm/ecosystem/integrations/#http-server).
+
+Docker:
+
+```console
+$ docker build -t cyclo-serve:local .
+$ docker run -d --name cyclo-serve -p 127.0.0.1:8080:8080 cyclo-serve:local
+```
+
 ## Разработка
 
 Правила работы с репозиторием — в [`AGENTS.md`](AGENTS.md).
