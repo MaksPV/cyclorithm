@@ -1,0 +1,15 @@
+target/
+.git/
+.github/
+site/
+docs/
+examples/
+editors/
+*.md
+Dockerfile
+docker-compose.yml
+.dockerignore
+crates/cyclorithm-python/.venv/
+**/__pycache__/
+**/.pytest_cache/
+**/.ruff_cache/
