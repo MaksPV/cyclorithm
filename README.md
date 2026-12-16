@@ -41,7 +41,7 @@ $ curl -sS -X POST 127.0.0.1:8080/run \
 
 Тело запроса: `{"code": "...", "params": {"start": "...", "end": "...", "libs"?: {...}}}`.
 Порт — `CYCLO_PORT` (дефолт `8080`), `GET /health` — проверка живости.
-Подробности и примеры — в [интеграциях](https://makspv.github.io/cyclorithm/dev/ecosystem/integrations/#http-server).
+Подробности и примеры — в [интеграциях](https://makspv.github.io/cyclorithm/ecosystem/integrations/#http-server).
 
 Docker:
 
