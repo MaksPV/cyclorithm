@@ -13,7 +13,9 @@
 
 use std::collections::HashMap;
 
-use crate::parser::{Expr, Invocation, Routine, Schedule};
+use crate::parser::{
+    Cond, CondRhs, DepKind, Expr, Invocation, MomentArg, MomentExpr, Routine, Schedule, Stmt,
+};
 
 use crate::Error;
 use crate::cond::{
@@ -21,7 +23,9 @@ use crate::cond::{
 };
 use crate::datetime::{parse_in_frame, parse_timezone};
 use crate::duration::{duration_ms, root_period_ms};
-use crate::validate::{NameTables, instantiate, plan_stmts, plan_stmts_with, root_actual_ms};
+use crate::validate::{
+    NameTables, blame, chain, instantiate, plan_ordinary_stmts, plan_stmts_with, root_actual_ms,
+};
 
 /// Зона кадра в мс (`file.or(query)`, минуты → мс): стена = абсолют + зона.
 /// Тот же кадр, что у `parse_in_frame` для наивных дат файла.
@@ -35,6 +39,20 @@ fn frame_zone_ms(file_zone: Option<i16>, query_zone: Option<i16>) -> i64 {
 struct StackFrame {
     name: String,
     params: Vec<(String, Value)>,
+}
+
+/// Абсолютные границы выпущенного запуска. У пропущенного запуска метки нет.
+struct LabelResolution {
+    start_ms: i128,
+    end_ms: i128,
+}
+
+/// Состояние одного экземпляра цикла. Курсор хранит максимальный конец
+/// выпущенных прямых детей как смещение от старта экземпляра.
+#[derive(Default)]
+struct MomentScope {
+    cursor_ms: i64,
+    labels: HashMap<String, LabelResolution>,
 }
 
 /// Кандидат `here.events`: строка инстанции с флагом `enabled`.
@@ -157,7 +175,10 @@ impl Candidate {
 }
 
 /// Словарь `here`: стек вызовов, все кандидаты и геттеры по флагу.
-/// Снимок «на данный момент» — строится заново на каждую строку;
+/// Снимок «на данный момент» — строится лениво, только если условие/блок
+/// ссылаются на `here` (см. `cond_uses_here`/`expr_uses_here`): построение —
+/// O(events) глубоких клонов, на каждое повторение без ссылки оно давало
+/// квадратику (repeat 2880 — секунды).
 /// в `action_attrs` замораживается копированием (вложенный `here` мёртв,
 /// живых ссылок нет). Отсутствующие `point`/`cycle`/`action`/`label` —
 /// без ключа (`Value` без null): доступ к ним — `unknown-field`.
@@ -182,6 +203,47 @@ fn here_value(stack: &[StackFrame], events: &[Candidate]) -> Value {
         ("enabled_events".to_owned(), Value::Array(enabled)),
         ("disabled_events".to_owned(), Value::Array(disabled)),
     ])
+}
+
+/// Есть ли отсылка к `here` в условии: предикат ленивого `here_value`.
+/// `here` зарезервировано (reserved-name) — объявить так ничего нельзя,
+/// любое вхождение имени и есть here-value. Имена предикатов/вызовов
+/// считаем консервативно (ложное срабатывание — лишь лишний снимок).
+fn cond_uses_here(c: &Cond) -> bool {
+    match c {
+        Cond::Or(cs) | Cond::And(cs) => cs.iter().any(cond_uses_here),
+        Cond::Not(c) => cond_uses_here(c),
+        Cond::Pred { name, args } => name == "here" || args.iter().any(expr_uses_here),
+        Cond::Cmp { left, right, .. } => {
+            expr_uses_here(left)
+                || match right {
+                    CondRhs::One(e) => expr_uses_here(e),
+                    CondRhs::Alt(es) => es.iter().any(expr_uses_here),
+                }
+        }
+        Cond::Truthy(e) => expr_uses_here(e),
+    }
+}
+
+/// Есть ли отсылка к `here` в выражении блока/аргумента (см. `cond_uses_here`).
+/// Ключ `.поле` — не идентификатор (`x.here` — не ссылка), строки — литералы.
+fn expr_uses_here(e: &Expr) -> bool {
+    match e {
+        Expr::Name(n) | Expr::Call { name: n, .. } if n == "here" => true,
+        Expr::Name(_) | Expr::Num(_) | Expr::Float(_) | Expr::Str(_) | Expr::Bool(_) | Expr::At => {
+            false
+        }
+        Expr::Map(pairs) => pairs.iter().any(|(_, v)| expr_uses_here(v)),
+        Expr::Array(xs) | Expr::Concat(xs) => xs.iter().any(expr_uses_here),
+        Expr::Call { args, .. } => args.iter().any(expr_uses_here),
+        Expr::Field { base, .. } => expr_uses_here(base),
+        Expr::Index { base, index } => expr_uses_here(base) || expr_uses_here(index),
+        Expr::Neg(x) => expr_uses_here(x),
+        Expr::Bin { left, right, .. } | Expr::Bit { left, right, .. } => {
+            expr_uses_here(left) || expr_uses_here(right)
+        }
+        Expr::Truth(c) => cond_uses_here(c),
+    }
 }
 
 /// Дескриптор таблицы для `TC`: `{duration, labels}` (метки — в мс).
@@ -235,6 +297,178 @@ fn routine_call_values(
         child.insert(param.clone(), v);
     }
     Ok((params, child))
+}
+
+// ---------------------------------------------------------------------------
+// Моменты issue 45: разрешение единой оси в абсолютное время.
+// ---------------------------------------------------------------------------
+
+/// Разрешить выражение момента в абсолютное время (мс epoch).
+/// Возвращает `None`, если зависимость не разрешена (метка не испущена) —
+/// вызывающий делает каскадный skip: событие не испускается, курсор стоит.
+/// `scope_base` — старт scope (мс epoch), `scope_limit` — длительность scope.
+/// Границы здесь не проверяются (кроме `-X` больше лимита) — их смотрит вызывающий.
+fn resolve_moment(
+    moment: &MomentExpr,
+    scope: &MomentScope,
+    scope_base: i128,
+    scope_limit: i64,
+    limit_raw: &str,
+    moment_raw: &str,
+) -> Result<Option<i128>, Error> {
+    match moment {
+        MomentExpr::Absolute { negative, duration } => {
+            let x = duration_ms(duration)?;
+            if *negative {
+                if x > scope_limit {
+                    return Err(Error::offset_out_of_bounds(moment_raw, limit_raw));
+                }
+                Ok(Some(scope_base + (scope_limit - x) as i128))
+            } else {
+                Ok(Some(scope_base + x as i128))
+            }
+        }
+        MomentExpr::Relative { offset } => {
+            let add = match offset {
+                Some(d) => duration_ms(d)?,
+                None => 0,
+            };
+            Ok(Some(scope_base + scope.cursor_ms as i128 + add as i128))
+        }
+        MomentExpr::Dependency { kind, label } => match scope.labels.get(label.as_str()) {
+            Some(lr) => Ok(Some(match kind {
+                DepKind::After | DepKind::Until => lr.end_ms,
+                DepKind::At => lr.start_ms,
+            })),
+            _ => Ok(None),
+        },
+        MomentExpr::Func { name, args } => resolve_moment_func(
+            name,
+            args,
+            scope,
+            scope_base,
+            scope_limit,
+            limit_raw,
+            moment_raw,
+        ),
+    }
+}
+
+/// Аргументы функций момента: голая метка — конец её инстанции
+/// (как `after`), длительность — от старта scope, выражение — рекурсивно.
+/// `None` — каскад (метка не испущена).
+fn resolve_moment_arg(
+    arg: &MomentArg,
+    scope: &MomentScope,
+    scope_base: i128,
+    scope_limit: i64,
+    limit_raw: &str,
+    moment_raw: &str,
+) -> Result<Option<i128>, Error> {
+    match arg {
+        MomentArg::Label(l) => match scope.labels.get(l.as_str()) {
+            Some(lr) => Ok(Some(lr.end_ms)),
+            _ => Ok(None),
+        },
+        MomentArg::Duration(d) => Ok(Some(scope_base + duration_ms(d)? as i128)),
+        MomentArg::Expr(e) => {
+            resolve_moment(e, scope, scope_base, scope_limit, limit_raw, moment_raw)
+        }
+    }
+}
+
+/// Функции момента: `start/end` — ровно 1 голая метка (старт/конец),
+/// `max/min` — ≥1 аргумента. Неразрешённый аргумент — каскадный `None`.
+/// Арность проверена в `validate_moments`; здесь — защита на случай
+/// прямого вызова без валидации.
+#[allow(clippy::too_many_arguments)]
+fn resolve_moment_func(
+    name: &str,
+    args: &[MomentArg],
+    scope: &MomentScope,
+    scope_base: i128,
+    scope_limit: i64,
+    limit_raw: &str,
+    moment_raw: &str,
+) -> Result<Option<i128>, Error> {
+    match name {
+        "start" | "end" => {
+            let label = match args {
+                [MomentArg::Label(l)] => l,
+                _ => {
+                    return Err(Error::invalid_moment_function(&format!(
+                        "'{name}' takes a bare label"
+                    )));
+                }
+            };
+            match scope.labels.get(label.as_str()) {
+                Some(lr) => Ok(Some(if name == "start" {
+                    lr.start_ms
+                } else {
+                    lr.end_ms
+                })),
+                _ => Ok(None),
+            }
+        }
+        "max" | "min" => {
+            if args.is_empty() {
+                return Err(Error::invalid_moment_function(&format!(
+                    "'{name}' takes at least 1 argument"
+                )));
+            }
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                match resolve_moment_arg(
+                    arg,
+                    scope,
+                    scope_base,
+                    scope_limit,
+                    limit_raw,
+                    moment_raw,
+                )? {
+                    Some(t) => values.push(t),
+                    None => return Ok(None),
+                }
+            }
+            let result = if name == "max" {
+                values.into_iter().max()
+            } else {
+                values.into_iter().min()
+            };
+            Ok(result)
+        }
+        _ => Err(Error::invalid_moment_function(&format!(
+            "unknown moment function '{name}'"
+        ))),
+    }
+}
+
+/// Длина вызова: `0` для действия точки, объявленная длительность
+/// для цикла, длительность таблицы для рутины.
+fn invocation_span(invocation: &Invocation, tables: &NameTables<'_>) -> Result<i64, Error> {
+    match invocation {
+        Invocation::PointAction { .. } => Ok(0),
+        Invocation::CycleCall { name, args } => {
+            if tables.routines.contains_key(name.as_str()) {
+                match args.first() {
+                    Some(Expr::Name(t)) => {
+                        let table = tables
+                            .tables
+                            .get(t.as_str())
+                            .expect("таблица уже проверена");
+                        duration_ms(&table.duration)
+                    }
+                    _ => unreachable!("форма вызова рутины проверена в validate_names"),
+                }
+            } else {
+                let cycle = tables
+                    .cycles
+                    .get(name.as_str())
+                    .expect("имена уже проверены");
+                duration_ms(&cycle.duration)
+            }
+        }
+    }
 }
 
 /// Спан экземпляра цикла для таймлайна: имя цикла и границы
@@ -291,31 +525,82 @@ fn unfold_root_instance(
         out,
         seq,
     };
-    let plans = plan_stmts(
-        &schedule.root.stmts,
-        period_ms,
-        &schedule.root.duration.raw,
-        tables,
-    )?;
     let stack = [StackFrame {
         name: "root_cycle".to_owned(),
         params: Vec::new(),
     }];
+    unfold_cycle_stmts(
+        &schedule.root.stmts,
+        base,
+        k,
+        &root_span,
+        &mut ctx,
+        &root_env,
+        &stack,
+        zone_ms,
+        period_ms,
+        &schedule.root.duration.raw,
+    )
+}
+
+/// Обычные абсолютные строки занимают свои интервалы сразу; динамические
+/// добавляют занятость при разрешении. К первой добивке все интервалы известны.
+#[allow(clippy::too_many_arguments)]
+fn unfold_cycle_stmts(
+    stmts: &[Stmt],
+    base: i128,
+    k: i128,
+    parent: &Span,
+    ctx: &mut Ctx<'_, '_, '_, '_>,
+    env: &HashMap<String, Value>,
+    stack: &[StackFrame],
+    zone_ms: i64,
+    limit: i64,
+    limit_raw: &str,
+) -> Result<(), Error> {
+    let mut occupied = Vec::new();
+    let plan = plan_ordinary_stmts(stmts, limit, limit_raw, ctx.tables, &mut occupied)?;
+    let mut gap_fills = plan.gap_fills.into_iter().peekable();
     let mut events = Vec::new();
-    for (st, pl) in schedule.root.stmts.iter().zip(plans.iter()) {
-        unfold_stmt(
-            st,
-            &pl.starts,
-            None,
-            base,
-            k,
-            &root_span,
-            &mut ctx,
-            &root_env,
-            &stack,
-            &mut events,
-            zone_ms,
-        )?;
+    let mut scope = MomentScope::default();
+    for (index, (stmt, placement)) in stmts.iter().zip(plan.placements).enumerate() {
+        if !matches!(stmt.moment, MomentExpr::Absolute { .. }) {
+            let occupancy = gap_fills.peek().map(|_| &mut occupied);
+            unfold_stmt_dynamic(
+                stmt,
+                base,
+                k,
+                parent,
+                ctx,
+                env,
+                stack,
+                &mut events,
+                zone_ms,
+                limit,
+                limit_raw,
+                &mut scope,
+                occupancy,
+            )?;
+        } else {
+            let placement = match gap_fills.next_if(|(row, _)| *row == index) {
+                Some((_, fill)) => fill.place(&mut occupied),
+                None => placement,
+            };
+            unfold_stmt(
+                stmt,
+                placement.starts,
+                None,
+                base,
+                k,
+                parent,
+                ctx,
+                env,
+                stack,
+                &mut events,
+                zone_ms,
+                &mut scope,
+            )?;
+        }
     }
     Ok(())
 }
@@ -548,10 +833,12 @@ struct Ctx<'a, 'n, 'o, 'm> {
 /// кандидаты ранее разобранных строк), `row_label` — метка строки в рутине.
 /// Невыполненная строка пишется в `here.events` с `enabled: false` и дальше
 /// не идёт (в timeline попадают только выполненные).
+/// Курсор и метки обновляются только для выпущенных запусков.
+/// При повторе строки метка обозначает последний выпущенный запуск.
 #[allow(clippy::too_many_arguments)]
 fn unfold_stmt(
     stmt: &crate::parser::Stmt,
-    starts: &[i64],
+    starts: impl IntoIterator<Item = i64>,
     row_label: Option<&str>,
     base: i128,
     k: i128,
@@ -561,12 +848,16 @@ fn unfold_stmt(
     stack: &[StackFrame],
     events: &mut Vec<Candidate>,
     zone_ms: i64,
+    scope: &mut MomentScope,
 ) -> Result<(), Error> {
-    for &start in starts {
+    for start in starts {
         let abs = i64::try_from(base + start as i128).unwrap_or(i64::MAX);
         let at = AtFrame::new(abs, zone_ms);
+        // Снимок `here` — O(events): строим только если условие на него ссылается.
         let mut cond_env = env.clone();
-        cond_env.insert("here".to_owned(), here_value(stack, events));
+        if stmt.condition.as_ref().is_some_and(cond_uses_here) {
+            cond_env.insert("here".to_owned(), here_value(stack, events));
+        }
         let enabled = match &stmt.condition {
             Some(cond) => eval_cond_with_env(cond, &at, ctx.defs, &cond_env)?,
             None => true,
@@ -594,8 +885,81 @@ fn unfold_stmt(
             events,
             zone_ms,
         )?;
+        let span = invocation_span(&stmt.invocation, ctx.tables)?;
+        scope.cursor_ms = scope.cursor_ms.max(start.saturating_add(span));
+        if let Some(label) = &stmt.launch_label {
+            scope.labels.insert(
+                label.0.clone(),
+                LabelResolution {
+                    start_ms: base + start as i128,
+                    end_ms: base + start as i128 + span as i128,
+                },
+            );
+        }
     }
     Ok(())
+}
+
+/// Развёртка строки с динамическим моментом (issue 45): момент разрешается
+/// в рантайме через курсор scope и таблицу меток, старты — через
+/// общие правила повторов, затем применяется обычная развёртка строки.
+/// `scope_limit`/`limit_raw` — длительность объемлющего scope.
+#[allow(clippy::too_many_arguments)]
+fn unfold_stmt_dynamic(
+    stmt: &crate::parser::Stmt,
+    base: i128,
+    k: i128,
+    parent: &Span,
+    ctx: &mut Ctx<'_, '_, '_, '_>,
+    env: &HashMap<String, Value>,
+    stack: &[StackFrame],
+    events: &mut Vec<Candidate>,
+    zone_ms: i64,
+    scope_limit: i64,
+    limit_raw: &str,
+    scope: &mut MomentScope,
+    occupied: Option<&mut Vec<(i64, i64)>>,
+) -> Result<(), Error> {
+    let raw = stmt.moment_raw();
+    let first = match resolve_moment(&stmt.moment, scope, base, scope_limit, limit_raw, &raw)? {
+        Some(t) => t,
+        None => {
+            // Каскадный skip: зависимость от неиспущенной метки.
+            // Смещение для `here` бессмысленно — кладём 0, курсор стоит.
+            let at = AtFrame::new(clamp_i64(base), zone_ms);
+            events.push(disabled_candidate(&stmt.invocation, None, 0, at, ctx)?);
+            return Ok(());
+        }
+    };
+    if first < base || first > base + scope_limit as i128 {
+        return Err(Error::offset_out_of_bounds(&raw, limit_raw));
+    }
+    let first_offset = (first - base) as i64;
+    let (count, step) = chain(stmt, first_offset, scope_limit, limit_raw, ctx.tables)?;
+    let end = i128::from(first_offset) + i128::from(count) * i128::from(step);
+    if end > i128::from(scope_limit) {
+        return Err(blame(
+            stmt,
+            &parent.cycle,
+            i64::try_from(end).unwrap_or(i64::MAX),
+            scope_limit,
+        ));
+    }
+
+    if count > 0
+        && step > 0
+        && let Some(occupied) = occupied
+    {
+        occupied.push((first_offset, end as i64));
+    }
+
+    let starts = (0..count).map(|index| {
+        let start = i128::from(first_offset) + i128::from(index) * i128::from(step);
+        start as i64
+    });
+    unfold_stmt(
+        stmt, starts, None, base, k, parent, ctx, env, stack, events, zone_ms, scope,
+    )
 }
 
 /// Кандидат невыполненной строки: аргументы не вычисляются (как и раньше),
@@ -731,8 +1095,11 @@ fn unfold(
             // Блок — либо литерал (значения-выражения), либо ссылка на
             // константу-мапу: оба вычислимы одним `eval_expr`. `here` в блоке —
             // заморозка момента (включая собственный кандидат): дальше не живой.
+            // Снимок — O(events): строим только если блок на `here` ссылается.
             let mut block_env = env.clone();
-            block_env.insert("here".to_owned(), here_value(stack, events));
+            if block.as_ref().is_some_and(expr_uses_here) {
+                block_env.insert("here".to_owned(), here_value(stack, events));
+            }
             let action_attrs = match block {
                 None => Vec::new(),
                 Some(b) => match eval_expr_with_env(b, &at, ctx.defs, &block_env)? {
@@ -813,24 +1180,18 @@ fn unfold(
                         params,
                     }))
                     .collect();
-                let mut child_events = Vec::new();
-                let plans = plan_stmts(&cycle.stmts, limit, &cycle.duration.raw, ctx.tables)?;
-                for (st, pl) in cycle.stmts.iter().zip(plans.iter()) {
-                    unfold_stmt(
-                        st,
-                        &pl.starts,
-                        None,
-                        base,
-                        k,
-                        &child_span,
-                        ctx,
-                        &child,
-                        &child_stack,
-                        &mut child_events,
-                        zone_ms,
-                    )?;
-                }
-                Ok(())
+                unfold_cycle_stmts(
+                    &cycle.stmts,
+                    base,
+                    k,
+                    &child_span,
+                    ctx,
+                    &child,
+                    &child_stack,
+                    zone_ms,
+                    limit,
+                    &cycle.duration.raw,
+                )
             }
         }
     }
@@ -917,6 +1278,9 @@ fn unfold_routine(
     // на инстанцию: тело пишет, вызовы слотов читают итог.
     let mut occupied: Vec<(i64, i64)> = Vec::new();
     let mut routine_events = Vec::new();
+    // Тела рутин — только абсолютные моменты (проверяет `validate_moments`):
+    // курсор scope здесь не нужен, меток `as` в рутинах нет по грамматике.
+    let mut routine_scope = MomentScope::default();
     let body = plan_stmts_with(
         &inst.body,
         limit,
@@ -932,7 +1296,7 @@ fn unfold_routine(
     {
         unfold_stmt(
             st,
-            &pl.starts,
+            pl.starts.iter().copied(),
             lab.as_deref(),
             base,
             k,
@@ -942,6 +1306,7 @@ fn unfold_routine(
             &child_stack,
             &mut routine_events,
             zone_ms,
+            &mut routine_scope,
         )?;
     }
     let fresh: HashMap<String, Value> = HashMap::new();
@@ -960,7 +1325,7 @@ fn unfold_routine(
     {
         unfold_stmt(
             st,
-            &pl.starts,
+            pl.starts.iter().copied(),
             Some(lab.as_str()),
             base,
             k,
@@ -970,6 +1335,7 @@ fn unfold_routine(
             &child_stack,
             &mut routine_events,
             zone_ms,
+            &mut routine_scope,
         )?;
     }
     Ok(())
@@ -1623,6 +1989,63 @@ schedule "Редкое" {
                 "2026-01-01T01:20:00",
                 "2026-01-01T01:25:00",
                 "2026-01-01T01:30:00",
+            ]
+        );
+    }
+
+    #[test]
+    fn gaps_pack_directions() {
+        // Окно DAY 2h30m: LESSON 0-60м и 90-150м, дыра 60-90м (30м).
+        // BREAK20 (20м): left → 1:00, right → 1:10, center → 1:05.
+        let head = "schedule \"T\" { point A { actions = [x]; } \
+            cycle LESSON duration = 1h { 0m: A.x(); } \
+            cycle BREAK20 duration = 20m { 0m: A.x(); } \
+            cycle DAY duration = 2h30m { \
+            0h: LESSON(); 1h30m: LESSON(); \
+            0h: fill gaps";
+        let tail = " until 2h30m BREAK20(); } \
+            root_cycle start_time = \"2026-01-01T00:00:00\", duration = 24h { 0h: DAY(); } }";
+        for (pack, expected) in [
+            ("", "2026-01-01T01:00:00"),
+            ("pack left", "2026-01-01T01:00:00"),
+            ("pack right", "2026-01-01T01:10:00"),
+            ("pack center", "2026-01-01T01:05:00"),
+        ] {
+            let src = if pack.is_empty() {
+                format!("{head}{tail}")
+            } else {
+                format!("{head} {pack}{tail}")
+            };
+            let (ast, t, d) = setup(&src);
+            let (s, e) = window("2026-01-01T00:00:00", "2026-01-02T00:00:00");
+            let got = times(&expand(ast, &t, d, s, e, None).unwrap());
+            assert_eq!(
+                got,
+                vec!["2026-01-01T00:00:00", expected, "2026-01-01T01:30:00",],
+                "pack `{pack}`"
+            );
+        }
+    }
+
+    #[test]
+    fn gaps_pack_center_rounds_down() {
+        // Дыра 30м, шаг 20м: остаток 10м делится пополам → сдвиг 5м вниз.
+        // Дыра 25м (LESSON в 1h25m), шаг 20м: остаток 5м → сдвиг 2м30с вниз.
+        let src = "schedule \"T\" { point A { actions = [x]; } \
+            cycle LESSON duration = 1h { 0m: A.x(); } \
+            cycle BREAK20 duration = 20m { 0m: A.x(); } \
+            cycle DAY duration = 2h30m { \
+            0h: LESSON(); 1h25m: LESSON(); \
+            0h: fill gaps pack center until 2h30m BREAK20(); } \
+            root_cycle start_time = \"2026-01-01T00:00:00\", duration = 24h { 0h: DAY(); } }";
+        let (ast, t, d) = setup(src);
+        let (s, e) = window("2026-01-01T00:00:00", "2026-01-02T00:00:00");
+        assert_eq!(
+            times(&expand(ast, &t, d, s, e, None).unwrap()),
+            vec![
+                "2026-01-01T00:00:00",
+                "2026-01-01T01:02:30",
+                "2026-01-01T01:25:00",
             ]
         );
     }
