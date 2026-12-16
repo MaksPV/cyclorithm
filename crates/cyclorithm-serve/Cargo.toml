@@ -1,0 +1,17 @@
+[package]
+name = "cyclorithm-serve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Stateless HTTP server for Cyclorithm: POST /run and GET /health"
+
+[[bin]]
+name = "cyclo-serve"
+path = "src/main.rs"
+
+[dependencies]
+cyclorithm-core = { path = "../cyclorithm-core" }
+chrono = "0.4"
+serde_json = { version = "1", features = ["preserve_order"] }
+tiny_http = "0.12"
