@@ -1258,10 +1258,11 @@ iCalendar (RFC 5545) будет содержать по одному <code>VEVEN
 </ul>
 <p>Проверять выгрузку по эталону <code>examples/valid/route.ics</code>.</p>
 <h2 id="http-">HTTP-сервер<a class="headerlink" href="#http-" title="Permanent link">&para;</a></h2>
-<p><strong>Статус</strong> — запланировано.</p>
-<p>Добавить сервер <code>cyclorithm-serve</code> на <code>tiny_http</code> с маршрутами <code>POST /run</code>,
-<code>POST /next</code> и <code>GET /health</code>. Для запуска подготовить образ Docker
-с многоэтапной сборкой.</p>
+<p><strong>Статус</strong> — сделано.</p>
+<p>Сервер <code>cyclo-serve</code> (крейт <code>cyclorithm-serve</code>) на <code>tiny_http</code>: <code>POST /run</code>
+принимает исходник и параметры окна, возвращает массив событий;
+<code>GET /health</code> — проверка живости. Образ Docker — многоэтапная сборка,
+запуск описан в <a href="../ecosystem/integrations/#http-server">интеграциях</a>.</p>
 <h2 id="iana-and-dst">Часовые пояса IANA и DST<a class="headerlink" href="#iana-and-dst" title="Permanent link">&para;</a></h2>
 <p><strong>Статус</strong> — запланировано.</p>
 <p>Поддержать имена часовых поясов, например <code>Europe/Moscow</code>, через

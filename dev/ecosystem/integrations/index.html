@@ -984,6 +984,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#http-server" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        HTTP-сервер
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#wasm-" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1186,6 +1197,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#http-server" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        HTTP-сервер
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#wasm-" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1228,6 +1250,35 @@
 
 
 <h1 id="_1">Интеграции<a class="headerlink" href="#_1" title="Permanent link">&para;</a></h1>
+<h2 id="http-server">HTTP-сервер<a class="headerlink" href="#http-server" title="Permanent link">&para;</a></h2>
+<p>Готовый сервер <code>cyclo-serve</code> (крейт <code>cyclorithm-serve</code>) работает без
+файловой системы и состояния. Он принимает исходник расписания в теле
+запроса и возвращает список событий за окно:</p>
+<div class="highlight"><pre><span></span><code><span class="gp">$ </span>cyclo-serve
+<span class="gp">$ </span>curl<span class="w"> </span>-sS<span class="w"> </span>-X<span class="w"> </span>POST<span class="w"> </span><span class="m">127</span>.0.0.1:8080/run<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>-H<span class="w"> </span><span class="s1">'Content-Type: application/json'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>-d<span class="w"> </span><span class="err">'</span><span class="o">{</span>
+<span class="go">      "code": "schedule \"T\" { point B { actions = [ring]; } cycle DAY duration = 24h { 12h: B.ring(); } root_cycle start_time = \"2026-01-01T00:00:00\", duration = 24h { 0h: DAY(); } }",</span>
+<span class="go">      "params": {"start": "2026-01-05", "end": "+2d"}</span>
+<span class="go">    }'</span>
+<span class="go">[{"time":"2026-01-05T12:00:00","action":"ring","point":"B","point_attrs":{},"action_attrs":{}},</span>
+<span class="go"> {"time":"2026-01-06T12:00:00","action":"ring","point":"B","point_attrs":{},"action_attrs":{}}]</span>
+</code></pre></div>
+<ul>
+<li><code>POST /run</code> — тело <code>{"code": "...", "params": {"start": "...", "end": "...", "libs"?: {путь: текст}}}</code>.
+  Даты — те же короткие формы, что у CLI, <code>libs</code> заменяет файлы для <code>use</code>.
+  Успех — <code>200</code> и JSON-массив событий (формат — <a href="../../reference/output/">вывод</a>).</li>
+<li><code>GET /health</code> — <code>200 ok</code>.</li>
+<li>Ошибки: кривой JSON, неверные поля или типы, тело больше 8 МиБ —
+  <code>400</code>/<code>413</code> и <code>{"error": "..."}</code>; ошибка языка или даты — <code>422</code>
+  с текстом как в stderr CLI.</li>
+<li>Порт — <code>CYCLO_PORT</code> (дефолт <code>8080</code>); <code>cyclo-serve --healthcheck</code> проверяет
+  <code>/health</code> (используется в <code>HEALTHCHECK</code> образа).</li>
+</ul>
+<p>Сборка и запуск в Docker (образ совместим с Podman):</p>
+<div class="highlight"><pre><span></span><code><span class="gp">$ </span>docker<span class="w"> </span>build<span class="w"> </span>-t<span class="w"> </span>cyclo-serve:local<span class="w"> </span>.
+<span class="gp">$ </span>docker<span class="w"> </span>run<span class="w"> </span>-d<span class="w"> </span>--name<span class="w"> </span>cyclo-serve<span class="w"> </span>-p<span class="w"> </span><span class="m">127</span>.0.0.1:8080:8080<span class="w"> </span>cyclo-serve:local
+</code></pre></div>
 <h2 id="wasm-">WASM-плейграунд<a class="headerlink" href="#wasm-" title="Permanent link">&para;</a></h2>
 <p>В <a href="https://makspv.github.io/cyclorithm-playground/">редакторе расписаний</a>
 можно рассчитать расписание прямо в браузере и посмотреть события на
